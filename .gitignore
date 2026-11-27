@@ -17,3 +17,5 @@ node_modules
 /data_cache.sqlite
 /chores.sqlite
 /.codegraph/codegraph.db
+/bak1/
+/bak-20260620/
