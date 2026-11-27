@@ -23,7 +23,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import my_calendar, weather, efrat_zmanim, chores, seating, data_cache
+from . import my_calendar, weather, efrat_zmanim, chores, seating, data_cache, display_schedule
 from .config import LOCAL_TZ
 from .chores_db import ChoresDatabase
 from .chores_api import create_chores_router, seed_default_chore_plans, refresh_tomorrow_chore_plan
@@ -49,9 +49,6 @@ def _setup_logging():
 
 _logger = _setup_logging()
 
-FRIDAY = 4
-SATURDAY = 5
-
 # Data refresh interval for the background scheduler
 _DATA_REFRESH_INTERVAL = datetime.timedelta(minutes=15)
 
@@ -62,41 +59,9 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
 
 def _is_data_type_relevant_at_time(data_type: str, now_utc: datetime.datetime) -> bool:
-    """
-    Determine if a data type is relevant for display at the given time.
-    
-    This centralizes the logic for when each data type should be shown:
-    - Always shown: zmanim, weather, calendar
-    - Friday before 16:00: chores (displayed instead of seating)
-    - Friday after 16:00 or Saturday 10:00-13:00: seating (displayed instead of chores)
-    
-    Args:
-        data_type: The type of data ("zmanim", "weather", "calendar", "chores", "seating")
-        now_utc: The current datetime to check relevance for
-        
-    Returns:
-        True if the data type is relevant for display at the given time
-    """
-    assert(now_utc.tzinfo is None or now_utc.tzinfo.utcoffset(now_utc) == datetime.timedelta(0)), "now_utc must be timezone-aware in UTC"
-    now = now_utc.replace(tzinfo=LOCAL_TZ)
-    wkday = now.weekday()
-    hour = now.hour
-    
-    # Always relevant data types
-    if data_type in ("zmanim", "weather", "calendar"):
-        return True
-    
-    # TODO: Make sure this times match the template-choosing code
-    # Conditional data types
-    if data_type == "chores":
-        # Chores are shown Friday until 16:00
-        return wkday == FRIDAY and hour < 16
-    
-    if data_type == "seating":
-        # Seating is shown Friday after 16:00 or Saturday 10:00-13:00
-        return (wkday == FRIDAY and hour >= 16) or (wkday == SATURDAY and 10 <= hour <= 13)
-    
-    return False
+    """Determine if a data type is relevant for display at the given time."""
+    return display_schedule.is_data_type_relevant(data_type, now_utc)
+
 
 # Global scheduler instance
 scheduler: Optional[BackgroundScheduler] = None
@@ -579,20 +544,7 @@ def load_template_from_file(file: Path) -> Tuple[Template, List[str]]:
 
 
 def load_template_by_time(now_utc: datetime.datetime) -> Tuple[Template, List[str]]:
-    now_local = now_utc.astimezone(LOCAL_TZ)
-    wkday = now_local.weekday()
-    hour = now_local.hour
-
-    # Default template is shabbat
-    template_path = Path("/app/assets/layout-shabbat.html")
-    # Friday until 16:00, use the chore template
-    if wkday == FRIDAY and hour < 16:
-        template_path = Path("/app/assets/layout-choreday.html")
-    # Friday and Shabbat, around meal-time, show seating layout
-    # (Uses the same logic as _is_data_type_relevant_at_time for seating)
-    if (wkday == FRIDAY and hour >= 16) or (wkday == SATURDAY and 10 <= hour <= 13):
-        template_path = Path("/app/assets/layout-shabbat-seating.html")
-    return load_template_from_file(file=template_path)
+    return load_template_from_file(file=display_schedule.get_template_path(now_utc))
 
 
 def find_missing_template_keys(
@@ -872,7 +824,11 @@ async def cache_status(client_last_updated_at: Optional[str] = Query(None, examp
             if expiration.tzinfo is None:
                 expiration = expiration.replace(tzinfo=datetime.timezone.utc)
             is_expired = expiration <= now
-            client_should_update = is_expired or (client_last_updated_at_dt and timestamp > client_last_updated_at_dt)
+            client_should_update = (
+                is_expired
+                or bool(client_last_updated_at_dt and timestamp > client_last_updated_at_dt)
+                or display_schedule.was_template_scheduled_since(data_type, timestamp, now)
+            )
             
             cache_info[data_type] = {
                 "updated_at": timestamp.isoformat(),
@@ -948,6 +904,7 @@ async def what_has_changed(client_last_updated_at: Optional[str] = Query(None, e
                 has_changed = timestamp > client_last_updated_at_dt
             else:
                 _logger.warning("client_last_updated_at is not provided, cannot determine if data has changed. Defaulting to False.")
+            has_changed = has_changed or display_schedule.was_template_scheduled_since(data_type, timestamp, now_utc)
             
             # Determine if this data type is relevant to the display at the given time
             is_relevant = _is_data_type_relevant_at_time(data_type, now_utc)

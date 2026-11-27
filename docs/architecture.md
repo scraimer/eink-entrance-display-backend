@@ -21,6 +21,7 @@ The Python package lives under `src/eink_backend`.
 | File | Responsibility |
 | --- | --- |
 | `src/eink_backend/main.py` | FastAPI application, route handlers, orchestration, template selection, HTML generation, image rendering |
+| `src/eink_backend/display_schedule.py` | Single schedule table driving template selection, data-type relevance, and schedule-triggered refresh |
 | `src/eink_backend/config.py` | Loads secrets and builds strongly-typed configuration objects |
 | `src/eink_backend/data_cache.py` | SQLite-backed cache with per-data-type TTL rules |
 | `src/eink_backend/efrat_zmanim.py` | Reads local zmanim JSON and picks the nearest relevant Shabbat data |
