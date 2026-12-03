@@ -9,6 +9,18 @@ The chores system stores all chore data in a local SQLite database (`chores.sqli
 For the database schema, see [chores-database-schema.md](chores-database-schema.md).
 For the full API reference, see [chores-api-reference.md](chores-api-reference.md).
 
+## Chore Plan UI
+
+The Chore Plan page initially loads today's persisted plan, or tomorrow's if
+today's is missing. If neither exists, it offers to create either one.
+Use the date selector to load another date; creating a missing plan requires
+confirmation. The header identifies the loaded date and offers separate
+reload and plan-regeneration actions. Plan controls are not in Management;
+chore editing and scheduling remain available there.
+
+Startup still generates plans for today and tomorrow, and the scheduled job
+refreshes tomorrow's plan. UI plan lookups themselves do not generate plans.
+
 ## Running Migrations
 
 The database is automatically initialized when the FastAPI application starts. Tables are created via SQLAlchemy's `Base.metadata.create_all()` in `ChoresDatabase.init_db()`.

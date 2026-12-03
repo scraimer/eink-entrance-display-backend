@@ -544,6 +544,27 @@ def refresh_tomorrow_chore_plan(db: ChoresDatabase) -> None:
     generate_and_store_plan(db, "tomorrow")
 
 
+def _read_persisted_plan(db: ChoresDatabase, plan_date: str) -> Optional[dict[str, Any]]:
+    """Return a normalized snapshot without generating or changing a plan."""
+    session = db.get_session()
+    try:
+        persisted = session.query(DatedChorePlan).filter(
+            DatedChorePlan.plan_date == plan_date
+        ).first()
+        if persisted is None:
+            return None
+        payload = json.loads(persisted.plan_data)
+        done_ids = {int(item) for item in payload.get("done_chore_ids", [])}
+        chores = payload.get("chores", [])
+        for chore in chores:
+            chore.setdefault("plan_date", plan_date)
+            chore_id = int(chore.get("id", -1))
+            chore["is_done"] = chore_id in done_ids or bool(chore.get("is_done", False))
+        return {"plan_date": plan_date, "chores": chores}
+    finally:
+        session.close()
+
+
 def build_chores_summary(
     db: ChoresDatabase,
     plan_date: Optional[str] = None,
@@ -560,22 +581,9 @@ def build_chores_summary(
     """
     effective_plan_date = _resolve_plan_date(plan_date)
     import pprint
-    session = db.get_session()
-    try:
-        persisted = session.query(DatedChorePlan).filter(
-            DatedChorePlan.plan_date == effective_plan_date
-        ).first()
-        if persisted:
-            payload = json.loads(persisted.plan_data)
-            done_ids = {int(item) for item in payload.get("done_chore_ids", [])}
-            chores = payload.get("chores", [])
-            for chore in chores:
-                chore.setdefault("plan_date", effective_plan_date)
-                chore_id = int(chore.get("id", -1))
-                chore["is_done"] = chore_id in done_ids or bool(chore.get("is_done", False))
-            return {"chores": chores}
-    finally:
-        session.close()
+    persisted = _read_persisted_plan(db, effective_plan_date)
+    if persisted is not None:
+        return {"chores": persisted["chores"]}
 
     generated = generate_and_store_plan(db, effective_plan_date)
     chores = generated.get("chores", [])
@@ -1585,6 +1593,44 @@ def create_chores_router(db: ChoresDatabase) -> APIRouter:
         """Generate or refresh a persisted chores plan for a selected date."""
         plan = generate_and_store_plan(db, request.plan_date)
         return APIResponse(success=True, data=plan)
+
+    @router.get("/plans/{plan_date}", response_model=APIResponse)
+    def get_plan(plan_date: str):
+        """Read a persisted plan without generating it."""
+        try:
+            if date.fromisoformat(plan_date).isoformat() != plan_date:
+                raise ValueError("Expected YYYY-MM-DD")
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail="plan_date must be YYYY-MM-DD") from ex
+        plan = _read_persisted_plan(db, plan_date)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Plan not found")
+        return APIResponse(success=True, data=plan)
+
+    @router.get("/states", response_model=APIResponse)
+    def list_chore_states():
+        """List current chore scheduling state without reading a plan."""
+        session = db.get_session()
+        try:
+            states = session.query(ChoreState).all()
+            return APIResponse(
+                success=True,
+                data=[
+                    ChoreStateResponse(
+                        id=state.id,
+                        chore_id=state.chore_id,
+                        last_executor_id=state.last_executor_id,
+                        last_execution_date=state.last_execution_date,
+                        fixed_executor_id=state.fixed_executor_id,
+                        next_execution_date=state.next_execution_date,
+                        created_at=state.created_at,
+                        updated_at=state.updated_at,
+                    )
+                    for state in states
+                ],
+            )
+        finally:
+            session.close()
 
     # ========================================================================
     # Ranking Endpoints

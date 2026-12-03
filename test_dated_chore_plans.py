@@ -57,6 +57,76 @@ def seed_people_and_chore(client: TestClient):
     return chore.json()["data"]["id"]
 
 
+def test_read_persisted_plan_does_not_generate_or_modify(tmp_path):
+    db = ChoresDatabase(f"sqlite:///{tmp_path / 'plans.sqlite'}")
+    db.init_db()
+    db.migrate_db()
+    client = make_client(db)
+    target = "2026-07-20"
+
+    assert client.get(f"/api/v1/chores/plans/{target}").status_code == 404
+    assert client.get("/api/v1/chores/plans/not-a-date").status_code == 400
+    session = db.get_session()
+    try:
+        assert session.query(DatedChorePlan).count() == 0
+    finally:
+        session.close()
+
+    generated = client.post("/api/v1/chores/plans/generate", json={"plan_date": target})
+    assert generated.status_code == 200
+    empty = client.get(f"/api/v1/chores/plans/{target}")
+    assert empty.status_code == 200
+    assert empty.json()["data"] == {"plan_date": target, "chores": []}
+
+    chore_id = seed_people_and_chore(client)
+    client.post("/api/v1/chores/plans/generate", json={"plan_date": target})
+    person = client.get("/api/v1/chores/people").json()["data"][0]
+    client.post(
+        "/api/v1/chores/executions",
+        json={"chore_id": chore_id, "executor_id": person["id"], "plan_date": target},
+    ).raise_for_status()
+    session = db.get_session()
+    try:
+        before = session.query(DatedChorePlan).filter_by(plan_date=target).one().plan_data
+    finally:
+        session.close()
+    response = client.get(f"/api/v1/chores/plans/{target}")
+    assert response.status_code == 200
+    assert response.json()["data"]["chores"][0]["is_done"] is True
+    assert response.json()["data"]["chores"] == client.get(
+        f"/api/v1/chores/summary?plan_date={target}"
+    ).json()["data"]["chores"]
+    session = db.get_session()
+    try:
+        assert session.query(DatedChorePlan).filter_by(plan_date=target).one().plan_data == before
+    finally:
+        session.close()
+        db.close()
+
+
+def test_summary_generates_missing_plan_and_state_read_does_not(tmp_path):
+    db = ChoresDatabase(f"sqlite:///{tmp_path / 'plans.sqlite'}")
+    db.init_db()
+    db.migrate_db()
+    client = make_client(db)
+    chore_id = seed_people_and_chore(client)
+    response = client.get("/api/v1/chores/states")
+    assert response.status_code == 200
+    assert response.json()["data"][0]["chore_id"] == chore_id
+    session = db.get_session()
+    try:
+        assert session.query(DatedChorePlan).count() == 0
+    finally:
+        session.close()
+    assert client.get("/api/v1/chores/summary?plan_date=2026-07-21").status_code == 200
+    session = db.get_session()
+    try:
+        assert session.query(DatedChorePlan).filter_by(plan_date="2026-07-21").count() == 1
+    finally:
+        session.close()
+        db.close()
+
+
 def test_today_tomorrow_and_iso_plan_generation():
     db, db_path = setup_db("today_tomorrow")
     client = make_client(db)

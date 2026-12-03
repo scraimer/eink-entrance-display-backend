@@ -545,12 +545,46 @@ DELETE /rankings/{person_id}/{chore_id}
 **Errors:**
 - 404: Ranking not found
 
+## Plan and State Endpoints
+
+### Read a persisted plan
+```
+GET /plans/{plan_date}
+```
+
+`plan_date` must be an ISO date in `YYYY-MM-DD` form. Returns
+`data: {"plan_date": "2026-07-20", "chores": [...]}` with the stored
+snapshot and completion state. An existing empty plan returns an empty list.
+Returns 404 if the plan does not exist and 400 for an invalid date. This
+operation never creates or refreshes a plan.
+
+### Generate or refresh a plan
+```
+POST /plans/generate
+```
+
+Send `{"plan_date": "2026-07-20"}`; `today` and `tomorrow` are also
+accepted. The resulting snapshot replaces the plan for that date.
+
+### List current chore states
+```
+GET /states
+```
+
+Returns current scheduling states, including `chore_id`,
+`next_execution_date`, and `fixed_executor_id`, without accessing or
+generating a plan.
+
 ## Composite Endpoints
 
 ### Summary
 ```
 GET /summary
 ```
+
+The optional `plan_date` parameter accepts an ISO date, `today`, or
+`tomorrow`. Unlike the read-only plan endpoint, summary generates and
+persists a missing plan; it defaults to today.
 
 **Response (200):**
 ```json

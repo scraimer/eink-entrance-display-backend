@@ -199,8 +199,8 @@
   <div id="tab-chores" class="tab-panel active">
     <div class="card">
       <div class="card-header">
-        <span>Chore Plan — <span id="selected-plan-date-label">—</span></span>
-        <button class="btn btn-ghost btn-sm" onclick="loadChores()">↻ Refresh</button>
+        <span>Chore Plan — <span id="selected-plan-date-label">No plan loaded</span></span>
+        <button id="reload-plan-btn" class="btn btn-ghost btn-sm" onclick="loadChores()" disabled>↻ Reload</button>
       </div>
       <div class="bulk-toolbar" style="justify-content:flex-start;gap:0.75rem">
         <div class="form-group">
@@ -208,13 +208,20 @@
           <input type="date" id="chore-plan-date-input">
         </div>
         <div class="form-group">
-          <button class="btn btn-primary btn-sm" onclick="applyChorePlanDate()">Load Plan Date</button>
+          <div class="form-row">
+            <button class="btn btn-primary btn-sm" onclick="applyChorePlanDate()">Load Plan Date</button>
+            <button id="refresh-plan-btn" class="btn btn-primary btn-sm" onclick="refreshSelectedPlanDate()" disabled>Refresh Plan</button>
+          </div>
           <button class="btn btn-ghost btn-sm" onclick="selectTodayPlanDate()" style="margin-top:0.25rem">Today</button>
           <button class="btn btn-ghost btn-sm" onclick="selectTomorrowPlanDate()" style="margin-top:0.25rem">Tomorrow</button>
         </div>
       </div>
       <div id="chores-error" class="error-banner"></div>
       <div id="chores-success" class="success-banner"></div>
+      <div id="plan-create-dialog" class="card" role="group" aria-labelledby="plan-create-text" style="display:none;margin:0.75rem 1rem;padding:0.75rem;border:1px solid #cbd5e0;box-shadow:none">
+        <div id="plan-create-text" style="margin-bottom:0.5rem"></div>
+        <div id="plan-create-actions" style="display:flex;gap:0.5rem;flex-wrap:wrap"></div>
+      </div>
       <div id="bulk-refresh-dialog" class="card" style="display:none;margin:0.75rem 1rem;padding:0.75rem;border:1px solid #cbd5e0;box-shadow:none">
         <div id="bulk-refresh-dialog-text" style="margin-bottom:0.5rem;font-size:0.9rem;color:#2d3748"></div>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
@@ -316,22 +323,6 @@
           <button class="btn btn-primary btn-sm" onclick="showAddChoreForm()">+ Add Chore</button>
         </div>
         <div id="mgmt-chores-error" class="error-banner"></div>
-        <div class="bulk-toolbar" style="justify-content:space-between;align-items:flex-end">
-          <div class="form-row" style="margin:0">
-            <div class="form-group">
-              <label for="plan-date-input">Selected Plan Date</label>
-              <input type="date" id="plan-date-input">
-            </div>
-            <div class="form-group">
-              <button class="btn btn-ghost btn-sm" onclick="selectTodayPlanDate()">Today</button>
-              <button class="btn btn-ghost btn-sm" onclick="selectTomorrowPlanDate()" style="margin-top:0.25rem">Tomorrow</button>
-            </div>
-            <div class="form-group">
-              <button class="btn btn-primary btn-sm" onclick="refreshSelectedPlanDate()">Refresh Selected Plan</button>
-            </div>
-          </div>
-          <div id="plan-action-success" class="success-banner" style="margin:0"></div>
-        </div>
         <table>
           <thead>
             <tr><th>Name</th><th>Frequency (weeks)</th><th></th></tr>
@@ -402,7 +393,9 @@ let summary = [];     // from /summary endpoint (chores + state + rankings)
 let peopleMap = {};   // id -> {name, ordinal}
 let choreStates = {}; // chore_id -> ChoreStateResponse
 let selectedChoreIds = new Set();
-let selectedPlanDate = getTodayIsoDate();
+let selectedPlanDate = null; // date of the currently displayed snapshot
+let planRequestId = 0;
+let pendingPlanCreate = null;
 let pendingBulkRefresh = null;
 
 const BULK_MAX_SELECTION = 10;
@@ -419,7 +412,9 @@ async function api(method, path, body) {
   const json = await res.json().catch(() => null);
   if (!res.ok) {
     const msg = json?.detail || json?.error || res.statusText;
-    throw new Error(msg);
+    const error = new Error(msg);
+    error.status = res.status;
+    throw error;
   }
   return json;
 }
@@ -484,53 +479,116 @@ function getTomorrowIsoDate() {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function summaryPath() {
-  return '/summary?plan_date=' + encodeURIComponent(selectedPlanDate);
+async function lookupPlan(planDate) {
+  try {
+    return (await api('GET', '/plans/' + encodeURIComponent(planDate))).data;
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
 }
 
 function updateSelectedPlanDateUI() {
   const label = document.getElementById('selected-plan-date-label');
-  if (label) label.textContent = selectedPlanDate || '—';
-  const managementInput = document.getElementById('plan-date-input');
-  if (managementInput) managementInput.value = selectedPlanDate || '';
+  if (label) {
+    label.textContent = !selectedPlanDate ? 'No plan loaded'
+      : selectedPlanDate === getTodayIsoDate() ? 'Today'
+      : selectedPlanDate === getTomorrowIsoDate() ? 'Tomorrow'
+      : selectedPlanDate;
+  }
   const choresInput = document.getElementById('chore-plan-date-input');
-  if (choresInput) choresInput.value = selectedPlanDate || '';
+  if (choresInput) choresInput.value = selectedPlanDate || getTodayIsoDate();
+  document.getElementById('reload-plan-btn').disabled = !selectedPlanDate;
+  document.getElementById('refresh-plan-btn').disabled = !selectedPlanDate;
 }
 
 function selectTodayPlanDate() {
-  selectedPlanDate = getTodayIsoDate();
-  updateSelectedPlanDateUI();
-  loadChores();
-  loadMgmtChores();
+  loadChores(getTodayIsoDate());
 }
 
 function selectTomorrowPlanDate() {
-  selectedPlanDate = getTomorrowIsoDate();
-  updateSelectedPlanDateUI();
-  loadChores();
-  loadMgmtChores();
+  loadChores(getTomorrowIsoDate());
 }
 
 function applyChorePlanDate() {
   const input = document.getElementById('chore-plan-date-input');
-  selectedPlanDate = (input && input.value) ? input.value : getTodayIsoDate();
+  loadChores((input && input.value) ? input.value : getTodayIsoDate());
+}
+
+function showPlanCreateDialog(planDate = null) {
+  pendingPlanCreate = planDate;
+  const dialog = document.getElementById('plan-create-dialog');
+  document.getElementById('plan-create-text').textContent = planDate
+    ? `No plan exists for ${planDate}. Create one?`
+    : 'No plan exists for today or tomorrow. Create one?';
+  document.getElementById('plan-create-actions').innerHTML = planDate
+    ? '<button class="btn btn-primary btn-sm" onclick="createMissingPlan(\'selected\')">Create</button>'
+    : '<button class="btn btn-primary btn-sm" onclick="createMissingPlan(\'today\')">Today</button>' +
+      '<button class="btn btn-primary btn-sm" onclick="createMissingPlan(\'tomorrow\')">Tomorrow</button>';
+  document.getElementById('plan-create-actions').innerHTML +=
+    '<button class="btn btn-ghost btn-sm" onclick="cancelPlanCreation()">Cancel</button>';
+  dialog.style.display = '';
+}
+
+function cancelPlanCreation() {
+  pendingPlanCreate = null;
+  document.getElementById('plan-create-dialog').style.display = 'none';
   updateSelectedPlanDateUI();
-  loadChores();
-  loadMgmtChores();
+}
+
+async function createMissingPlan(choice) {
+  const planDate = choice === 'today' ? getTodayIsoDate()
+    : choice === 'tomorrow' ? getTomorrowIsoDate() : pendingPlanCreate;
+  if (!planDate) return;
+  cancelPlanCreation();
+  const requestId = ++planRequestId;
+  clearError('chores-error');
+  try {
+    await api('POST', '/plans/generate', { plan_date: planDate });
+    if (requestId === planRequestId) await loadChores(planDate);
+  } catch (e) {
+    if (requestId === planRequestId) showError('chores-error', e.message);
+  }
+}
+
+async function loadInitialPlan() {
+  const requestId = ++planRequestId;
+  clearError('chores-error');
+  try {
+    const today = getTodayIsoDate();
+    const tomorrow = getTomorrowIsoDate();
+    const todayPlan = await lookupPlan(today);
+    if (requestId !== planRequestId) return;
+    const planDate = todayPlan ? today : (await lookupPlan(tomorrow) ? tomorrow : null);
+    if (requestId !== planRequestId) return;
+    if (planDate) {
+      await loadChores(planDate);
+    } else {
+      document.getElementById('chores-tbody').innerHTML =
+        '<tr><td colspan="5" class="empty">No plan loaded.</td></tr>';
+      showPlanCreateDialog();
+    }
+  } catch (e) {
+    if (requestId === planRequestId) {
+      document.getElementById('chores-tbody').innerHTML =
+        '<tr><td colspan="5" class="empty">No plan loaded.</td></tr>';
+      showError('chores-error', e.message);
+    }
+  }
 }
 
 async function refreshSelectedPlanDate() {
-  clearError('mgmt-chores-error');
-  clearSuccess('plan-action-success');
-  const input = document.getElementById('plan-date-input');
-  if (input && input.value) selectedPlanDate = input.value;
-  updateSelectedPlanDateUI();
+  if (!selectedPlanDate) return;
+  const planDate = selectedPlanDate;
+  const requestId = ++planRequestId;
+  clearError('chores-error');
+  clearSuccess('chores-success');
   try {
-    await api('POST', '/plans/generate', { plan_date: selectedPlanDate });
-    await Promise.all([loadChores(), loadMgmtChores()]);
-    showSuccess('plan-action-success', `Plan refreshed for ${selectedPlanDate}`);
+    await api('POST', '/plans/generate', { plan_date: planDate });
+    if (requestId !== planRequestId) return;
+    if (await loadChores(planDate)) showSuccess('chores-success', `Plan refreshed for ${planDate}`);
   } catch (e) {
-    showError('mgmt-chores-error', e.message);
+    if (requestId === planRequestId) showError('chores-error', e.message);
   }
 }
 
@@ -572,18 +630,29 @@ function switchMgmtSection(section) {
 // ============================================================
 // TAB 1 — Chores List
 // ============================================================
-async function loadChores() {
+async function loadChores(planDate = selectedPlanDate) {
+  if (!planDate) return loadInitialPlan();
+  const requestId = ++planRequestId;
+  cancelPlanCreation();
   clearError('chores-error');
   clearSuccess('chores-success');
   const tbody = document.getElementById('chores-tbody');
-  tbody.innerHTML = '<tr><td colspan="5" class="empty">Loading…</td></tr>';
+  if (!selectedPlanDate) tbody.innerHTML = '<tr><td colspan="5" class="empty">Loading…</td></tr>';
   try {
-    const [summaryRes, peopleRes] = await Promise.all([
-      api('GET', summaryPath()),
+    const [plan, peopleRes] = await Promise.all([
+      lookupPlan(planDate),
       api('GET', '/people'),
     ]);
+    if (requestId !== planRequestId) return false;
+    if (!plan) {
+      if (!selectedPlanDate) tbody.innerHTML = '<tr><td colspan="5" class="empty">No plan loaded.</td></tr>';
+      showPlanCreateDialog(planDate);
+      return false;
+    }
+    selectedPlanDate = planDate;
+    updateSelectedPlanDateUI();
     people = peopleRes.data || [];
-    summary = summaryRes.data?.chores || [];
+    summary = plan.chores;
     peopleMap = Object.fromEntries(people.map(p => [p.id, p]));
     const visibleIds = new Set(summary.map(chore => chore.id));
     selectedChoreIds = new Set([...selectedChoreIds].filter(choreId => visibleIds.has(choreId)));
@@ -604,7 +673,7 @@ async function loadChores() {
     if (summary.length === 0) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty">No chores yet. Add some in Management.</td></tr>';
       updateBulkControls();
-      return;
+      return true;
     }
 
     const isDueTodayOrTomorrow = (chore) => {
@@ -658,10 +727,14 @@ async function loadChores() {
 
     tbody.innerHTML = `${firstHeader}${firstBody}${secondHeader}${secondBody}`;
     updateBulkControls();
+    return true;
   } catch(e) {
-    showError('chores-error', e.message);
-    tbody.innerHTML = '';
-    updateBulkControls();
+    if (requestId === planRequestId) {
+      showError('chores-error', e.message);
+      if (!selectedPlanDate) tbody.innerHTML = '<tr><td colspan="5" class="empty">No plan loaded.</td></tr>';
+      updateBulkControls();
+    }
+    return false;
   }
 }
 
@@ -807,8 +880,9 @@ async function handleBulkRefreshChoice(choice) {
 
   try {
     if (choice === 'today' || choice === 'tomorrow') {
-      await api('POST', '/plans/generate', { plan_date: choice });
-      await Promise.all([loadChores(), loadMgmtChores()]);
+      const planDate = choice === 'today' ? getTodayIsoDate() : getTomorrowIsoDate();
+      await api('POST', '/plans/generate', { plan_date: planDate });
+      if (selectedPlanDate === planDate) await loadChores();
       showSuccess(
         'chores-success',
         `Updated ${bulkUpdate.updatedCount} chores to due date ${bulkUpdate.nextExecutionDate}. Refreshed ${choice} plan.`
@@ -1181,12 +1255,15 @@ async function loadMgmtChores() {
   const tbody = document.getElementById('mgmt-chores-tbody');
   tbody.innerHTML = '<tr><td colspan="3" class="empty">Loading…</td></tr>';
   try {
-    const summaryRes = await api('GET', summaryPath());
-    const summaryChores = summaryRes.data?.chores || [];
-    choreStates = Object.fromEntries(summaryChores.map(c => [c.id, c.state || {}]));
-    const visibleChores = summaryChores.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const [choresRes, statesRes] = await Promise.all([
+      api('GET', '/chores'),
+      api('GET', '/states'),
+    ]);
+    allChores = choresRes.data || [];
+    choreStates = Object.fromEntries((statesRes.data || []).map(state => [state.chore_id, state]));
+    const visibleChores = allChores.slice().sort((a, b) => a.name.localeCompare(b.name));
     if (visibleChores.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="3" class="empty">No chores in this plan date.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="3" class="empty">No chores yet.</td></tr>';
       return;
     }
     tbody.innerHTML = visibleChores.map(c => choreRowHTML(c)).join('');
@@ -1445,24 +1522,13 @@ function toggleScoreBreakdown(badgeEl) {
 // ============================================================
 (function init() {
   updateSelectedPlanDateUI();
-  const planDateInput = document.getElementById('plan-date-input');
-  if (planDateInput) {
-    planDateInput.value = selectedPlanDate;
-    planDateInput.addEventListener('change', () => {
-      selectedPlanDate = planDateInput.value || getTodayIsoDate();
-      updateSelectedPlanDateUI();
-      loadChores();
-      loadMgmtChores();
-    });
-  }
-  const choresPlanDateInput = document.getElementById('chore-plan-date-input');
-  if (choresPlanDateInput) {
-    choresPlanDateInput.value = selectedPlanDate;
-    choresPlanDateInput.addEventListener('change', () => {
-      selectedPlanDate = choresPlanDateInput.value || getTodayIsoDate();
-      updateSelectedPlanDateUI();
-    });
-  }
+  window.setInterval(() => {
+    const label = document.getElementById('selected-plan-date-label');
+    if (selectedPlanDate && label) {
+      label.textContent = selectedPlanDate === getTodayIsoDate() ? 'Today'
+        : selectedPlanDate === getTomorrowIsoDate() ? 'Tomorrow' : selectedPlanDate;
+    }
+  }, 60000);
 
   const hash = location.hash.replace('#', '') || 'chores';
   const validTab = ['chores', 'management', 'audit'].includes(hash) ? hash : 'chores';
